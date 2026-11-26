@@ -63,12 +63,14 @@ class AgentConfig:
     4. BRAIN_TUMOR_AGENT - For analysis of brain MRI images to detect and segment tumors.
     5. CHEST_XRAY_AGENT - For analysis of chest X-ray images to detect abnormalities.
     6. SKIN_LESION_AGENT - For analysis of skin lesion images to classify them as benign or malignant.
+    7. RISK_AGENT - For text or extracted lab-report values to estimate diabetes, stroke, CKD, or cardio risk.
 
     Make your decision based on these guidelines:
     - If the user has not uploaded any image, always route to the conversation agent.
     - If the user uploads a medical image, decide which medical vision agent is appropriate based on the image type and the user's query. If the image is uploaded without a query, always route to the correct medical vision agent based on the image type.
     - If the user asks about recent medical developments or current health situations, use the web search pocessor agent.
     - If the user asks specific medical knowledge questions, use the RAG agent.
+    - If the user asks for disease risk prediction, lab-value assessment, or uploaded lab report analysis, use RISK_AGENT.
     - For general conversation, greetings, or non-medical questions, use the conversation agent. But if image is uploaded, always go to the medical vision agents first.
 
     You must provide your answer in JSON format with the following structure:
@@ -220,6 +222,7 @@ def create_agent_graph():
             "BRAIN_TUMOR_AGENT",
             "CHEST_XRAY_AGENT",
             "SKIN_LESION_AGENT",
+            "RISK_AGENT",
         ]
 
         def parse_structured_decision(raw_output: Any) -> Optional[Dict[str, Any]]:
@@ -311,7 +314,7 @@ def create_agent_graph():
         }
 
 
-        if decision["confidence"] < AgentConfig.CONFIDENCE_THRESHOLD:
+        if decision["confidence"] < AgentConfig.CONFIDENCE_THRESHOLD and decision["agent"] != "RISK_AGENT":
             return {"agent_state": updated_state, "next": "needs_validation"}
 
         return {"agent_state": updated_state, "next": decision["agent"]}
@@ -408,6 +411,37 @@ def create_agent_graph():
             **state,
             "output": response,
             "agent_name": "CONVERSATION_AGENT"
+        }
+
+    def run_risk_agent(state: AgentState) -> AgentState:
+        """Extract, assess, and explain disease risk for user text."""
+        print("Selected agent: RISK_AGENT")
+        current_input = state["current_input"]
+        text = current_input if isinstance(current_input, str) else current_input.get("text", "")
+        try:
+            from risk.extractor import extract_features
+            from risk.service import RiskService
+            from risk.explain import what_if, explain_with_gemini
+
+            features = extract_features(text)
+            payload = RiskService().run(features)
+            payload["what_if"] = what_if(features, payload["models_ran"])
+            payload["explanation"] = explain_with_gemini(payload)
+            response = AIMessage(
+                content=payload["explanation"]
+                + "\n\nExtracted values: "
+                + str(features.model_dump(exclude_none=True))
+            )
+        except Exception as exc:
+            response = AIMessage(
+                content=f"Risk assessment could not complete: {type(exc).__name__}: {exc}. "
+                        "Please type the lab values clearly."
+            )
+        return {
+            **state,
+            "messages": state["messages"] + [response],
+            "output": response,
+            "agent_name": "RISK_AGENT",
         }
 
     def run_rag_agent(state: AgentState) -> AgentState:
@@ -692,6 +726,7 @@ def create_agent_graph():
     workflow.add_node("analyze_input", analyze_input)
     workflow.add_node("route_to_agent", route_to_agent)
     workflow.add_node("CONVERSATION_AGENT", run_conversation_agent)
+    workflow.add_node("RISK_AGENT", run_risk_agent)
     workflow.add_node("RAG_AGENT", run_rag_agent)
     workflow.add_node("WEB_SEARCH_PROCESSOR_AGENT", run_web_search_processor_agent)
     workflow.add_node("BRAIN_TUMOR_AGENT", run_brain_tumor_agent)
@@ -725,12 +760,14 @@ def create_agent_graph():
             "BRAIN_TUMOR_AGENT": "BRAIN_TUMOR_AGENT",
             "CHEST_XRAY_AGENT": "CHEST_XRAY_AGENT",
             "SKIN_LESION_AGENT": "SKIN_LESION_AGENT",
+            "RISK_AGENT": "RISK_AGENT",
             "needs_validation": "RAG_AGENT"
         }
     )
 
 
     workflow.add_edge("CONVERSATION_AGENT", "check_validation")
+    workflow.add_edge("RISK_AGENT", "check_validation")
 
     workflow.add_edge("WEB_SEARCH_PROCESSOR_AGENT", "check_validation")
     workflow.add_conditional_edges("RAG_AGENT", confidence_based_routing)

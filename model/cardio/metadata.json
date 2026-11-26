@@ -1,0 +1,37 @@
+{
+    "model_name": "XGBoost",
+    "features": [
+        "age_years",
+        "gender",
+        "height",
+        "weight",
+        "bmi",
+        "ap_hi",
+        "ap_lo",
+        "cholesterol",
+        "gluc",
+        "smoke",
+        "alco",
+        "active"
+    ],
+    "target": "cardio",
+    "target_mapping": {
+        "0": "No cardiovascular disease",
+        "1": "Cardiovascular disease"
+    },
+    "threshold": 0.5,
+    "training_samples": 54934,
+    "testing_samples": 13734,
+    "metrics": {
+        "accuracy": 0.735037134119703,
+        "precision": 0.7503570861767973,
+        "recall": 0.6959081542537533,
+        "f1": 0.7221076746849943,
+        "roc_auc": 0.803868464631023,
+        "pr_auc": 0.7875888774900537
+    },
+    "versions": {
+        "sklearn": "1.6.1",
+        "xgboost": "3.4.1"
+    }
+}

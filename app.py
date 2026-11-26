@@ -97,6 +97,10 @@ class SpeechRequest(BaseModel):
     voice_id: Optional[str] = None
 
 
+class RiskRequest(BaseModel):
+    text: str
+
+
 async def run_agent_query(query: Union[str, Dict[str, Any]]) -> Dict[str, Any]:
     try:
         return await asyncio.wait_for(
@@ -130,6 +134,73 @@ async def index(request: Request):
 def health_check():
     """Health check endpoint for Docker health checks"""
     return {"status": "healthy"}
+
+
+@app.post("/api/risk")
+async def assess_risk(request: RiskRequest):
+    """Extract health values from text and run the four risk models."""
+    try:
+        from risk.extractor import extract_features
+        from risk.service import RiskService
+        from risk.explain import what_if, explain_with_gemini
+
+        features = await asyncio.to_thread(extract_features, request.text)
+        payload = RiskService().run(features)
+        payload["what_if"] = what_if(features, payload["models_ran"])
+        payload["explanation"] = await asyncio.to_thread(explain_with_gemini, payload)
+        return {"status": "success", "features": features.model_dump(exclude_none=True), "risk": payload}
+    except RuntimeError as exc:
+        return JSONResponse(
+            status_code=502,
+            content={"status": "error", "response": str(exc)},
+        )
+    except Exception as exc:
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "response": f"Risk assessment failed: {type(exc).__name__}: {exc}"},
+        )
+
+
+@app.post("/api/risk/upload")
+async def assess_risk_upload(file: UploadFile = File(...)):
+    """Extract health values from an uploaded PDF or lab-image file."""
+    suffix = (Path(file.filename or "").suffix.lower())
+    if suffix not in {".pdf", ".png", ".jpg", ".jpeg", ".webp"}:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "response": "Supported types: PDF, PNG, JPG, JPEG, WebP"},
+        )
+    if file.size is not None and file.size > config.api.max_image_upload_size * 1024 * 1024:
+        return JSONResponse(
+            status_code=413,
+            content={"status": "error", "response": "Uploaded file is too large"},
+        )
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
+            temp_file.write(await file.read())
+            temp_path = temp_file.name
+        from risk.file_processing import extract_from_upload
+        from risk.service import RiskService
+        from risk.explain import what_if, explain_with_gemini
+
+        features = await asyncio.to_thread(extract_from_upload, temp_path)
+        payload = RiskService().run(features)
+        payload["what_if"] = what_if(features, payload["models_ran"])
+        payload["explanation"] = await asyncio.to_thread(explain_with_gemini, payload)
+        return {"status": "success", "features": features.model_dump(exclude_none=True), "risk": payload}
+    except RuntimeError as exc:
+        return JSONResponse(status_code=502, content={"status": "error", "response": str(exc)})
+    except Exception as exc:
+        traceback.print_exc()
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "response": f"Risk file assessment failed: {type(exc).__name__}: {exc}"},
+        )
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
 
 @app.post("/chat")
 async def chat(

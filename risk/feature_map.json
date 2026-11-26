@@ -1,0 +1,6 @@
+{
+  "diabetes": ["glucose_mg_dl", "bmi", "age_years", "blood_pressure_diastolic", "pregnancies", "skin_thickness_mm", "insulin_mu_ml", "diabetes_pedigree"],
+  "stroke": ["age_years", "hypertension", "heart_disease", "avg_glucose_level_mg_dl", "bmi", "gender", "ever_married", "work_type", "residence_type", "smoking_status"],
+  "ckd": ["age_years", "bp_mmHg", "specific_gravity", "albumin", "sugar", "rbc", "pc", "pcc", "ba", "blood_glucose_mg_dl", "blood_urea", "serum_creatinine", "sodium", "potassium", "hemoglobin", "packed_cell_volume", "wbcc", "rbcc", "htn", "dm", "cad", "appet", "pe", "ane"],
+  "cardio": ["age_years", "gender", "height_cm", "weight_kg", "bmi", "ap_hi", "ap_lo", "cholesterol_mg_dl", "glucose_mg_dl_cardio", "smoke", "alco", "active"]
+}

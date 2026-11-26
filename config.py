@@ -13,6 +13,7 @@ from langchain_google_genai import (
     HarmCategory,
 )
 
+
 load_dotenv()
 
 
@@ -163,6 +164,15 @@ class APIConfig:
         self.max_image_upload_size = 5
 
 
+class RiskConfig:
+    def __init__(self):
+        self.diabetes_model_path = "./model/diabetes/model.pkl"
+        self.stroke_model_path = "./model/stroke/model.pkl"
+        self.ckd_model_path = "./model/ckd/model.joblib"
+        self.cardio_model_path = "./model/cardio/pipeline.joblib"
+        self.ckd_metadata_path = "./model/ckd/metadata.json"
+
+
 class UIConfig:
     def __init__(self):
         self.theme = "light"
@@ -181,6 +191,7 @@ class Config:
         self.speech = SpeechConfig()
         self.validation = ValidationConfig()
         self.ui = UIConfig()
+        self.risk = RiskConfig()
         self.eleven_labs_api_key = os.getenv("ELEVEN_LABS_API_KEY")
         self.tavily_api_key = os.getenv("TAVILY_API_KEY")
         self.max_conversation_history = 20

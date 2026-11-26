@@ -1,0 +1,47 @@
+{
+    "model_name": "Random Forest",
+    "disease": "Chronic Kidney Disease",
+    "dataset": "UCI Chronic Kidney Disease",
+    "total_records": 400,
+    "total_features": 24,
+    "target_mapping": {
+        "ckd": 1,
+        "notckd": 0
+    },
+    "feature_names": [
+        "age",
+        "bp",
+        "sg",
+        "al",
+        "su",
+        "rbc",
+        "pc",
+        "pcc",
+        "ba",
+        "bgr",
+        "bu",
+        "sc",
+        "sod",
+        "pot",
+        "hemo",
+        "pcv",
+        "wbcc",
+        "rbcc",
+        "htn",
+        "dm",
+        "cad",
+        "appet",
+        "pe",
+        "ane"
+    ],
+    "test_metrics": {
+        "accuracy": 1.0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1_score": 1.0,
+        "roc_auc": 1.0,
+        "specificity": 1.0
+    },
+    "random_state": 42,
+    "sklearn_version": "1.6.1"
+}
