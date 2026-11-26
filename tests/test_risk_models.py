@@ -199,6 +199,101 @@ def test_extractor_with_mocked_llm_returns_patient_features():
     assert extracted == expected
 
 
+def test_image_extractor_sends_report_image_to_multimodal_llm(tmp_path):
+    from risk.extractor import extract_features_from_image
+
+    image_path = tmp_path / "lab-report.png"
+    image_path.write_bytes(b"test image bytes")
+    expected = PatientFeatures(
+        age_years=73,
+        gender="male",
+        urine_volume_ml=20,
+        urine_colour="straw",
+        urine_appearance="clear",
+        urine_reaction="acidic",
+        urine_sugar_result="+++",
+        urine_albumin_result="faint trace",
+        urine_phosphates_result="absent",
+        urine_pus_cells_per_hpf="1-2",
+        urine_epithelial_cells_per_hpf="1-2",
+        urine_casts_result="nil",
+    )
+    mock_llm = MagicMock()
+    mock_structured_llm = MagicMock()
+    mock_structured_llm.invoke.return_value = expected
+    mock_llm.with_structured_output.return_value = mock_structured_llm
+
+    with patch("risk.extractor.make_extractor_llm", return_value=mock_llm):
+        extracted = extract_features_from_image(str(image_path))
+
+    message = mock_structured_llm.invoke.call_args.args[0][0]
+    assert extracted == expected
+    assert "clearly legible health measurements" in message.content[0]["text"]
+    assert "Never convert qualitative results" in message.content[0]["text"]
+    assert message.content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert extracted.sugar is None
+    assert extracted.albumin is None
+
+
+def test_image_upload_with_no_extracted_values_returns_clear_error(tmp_path, monkeypatch):
+    from risk.file_processing import extract_from_upload
+
+    image_path = tmp_path / "unclear-report.png"
+    image_path.write_bytes(b"test image bytes")
+    monkeypatch.setattr(
+        "risk.file_processing.extract_features_from_image",
+        lambda _path: PatientFeatures(),
+    )
+
+    with pytest.raises(RuntimeError, match="No health values could be read"):
+        extract_from_upload(str(image_path))
+
+
+def test_risk_upload_endpoint_returns_extracted_values_and_formatted_results(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import app as app_module
+
+    features = PatientFeatures(
+        age_years=55,
+        gender="female",
+        height_cm=160,
+        weight_kg=80,
+        glucose_mg_dl=180,
+        ap_hi=150,
+        ap_lo=95,
+        heart_disease=False,
+        cholesterol_mg_dl=250,
+        smoke=False,
+        urine_sugar_result="+++",
+        urine_albumin_result="faint trace",
+    )
+    monkeypatch.setattr(
+        "risk.file_processing.extract_from_upload",
+        lambda _path: features,
+    )
+    monkeypatch.setattr(
+        "risk.explain.build_explanation",
+        lambda _payload: "Simple screening explanation.",
+    )
+
+    with TestClient(app_module.app) as client:
+        response = client.post(
+            "/api/risk/upload",
+            files={"file": ("lab-report.png", b"test image bytes", "image/png")},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["features"]["glucose_mg_dl"] == 180
+    assert payload["features"]["ap_lo"] == 95
+    assert payload["features"]["urine_sugar_result"] == "+++"
+    assert payload["features"]["urine_albumin_result"] == "faint trace"
+    assert payload["risk"]["models_ran"]
+    assert "**Diabetes**:" in payload["response"]
+    assert "**Cardio**:" in payload["response"]
+
+
 def test_missing_model_file_disables_only_that_disease(tmp_path):
     root = Path(__file__).resolve().parent.parent
     registry = ModelRegistry({

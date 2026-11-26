@@ -6,15 +6,20 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, Union, Optional, List
 import glob
+import json
+import logging
 import threading
 import time
 import traceback
 from io import BytesIO
 
+import httpx
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Depends, Request, Response, Cookie
 from fastapi.responses import JSONResponse, FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from google.api_core import exceptions as google_exceptions
+from PIL import UnidentifiedImageError
 from pydantic import BaseModel
 
 import uvicorn
@@ -42,6 +47,7 @@ from agents.agent_decision import process_query
 from risk.registry import REGISTRY as RISK_MODEL_REGISTRY
 
 
+LOGGER = logging.getLogger(__name__)
 config = Config()
 
 
@@ -99,6 +105,419 @@ class SpeechRequest(BaseModel):
     voice_id: Optional[str] = None
 
 
+class ProviderRequestError(Exception):
+    """Structured upstream/processing failure for chat and image upload endpoints."""
+
+    def __init__(self, status_code: int, error_type: str, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_type = error_type
+        self.message = message
+
+
+def _extract_provider_detail(payload: Any) -> str:
+    """Extract a concise human-readable error description from a provider payload."""
+    if payload is None:
+        return ""
+    if isinstance(payload, bytes):
+        payload = payload.decode("utf-8", errors="replace")
+    if isinstance(payload, str):
+        text = payload.strip()
+        if text.startswith("{") or text.startswith("["):
+            try:
+                return _extract_provider_detail(json.loads(text))
+            except ValueError:
+                return text
+        return text
+    if isinstance(payload, dict):
+        detail = payload.get("detail")
+        if detail is not None:
+            extracted = _extract_provider_detail(detail)
+            status = payload.get("status")
+            code = payload.get("code")
+            parts = [str(p) for p in (status, code, extracted) if p]
+            return " - ".join(dict.fromkeys(parts))
+        parts = []
+        for key in ("status", "code", "type", "message", "error"):
+            value = payload.get(key)
+            if isinstance(value, (dict, list)):
+                nested = _extract_provider_detail(value)
+                if nested:
+                    parts.append(nested)
+            elif value:
+                parts.append(str(value))
+        return " - ".join(dict.fromkeys(parts)) if parts else str(payload)
+    if isinstance(payload, list):
+        return "; ".join(filter(None, (_extract_provider_detail(item) for item in payload)))
+    return str(payload)
+
+
+def _format_detail_suffix(detail: str, max_len: int = 220) -> str:
+    cleaned = " ".join(detail.split())
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3].rstrip() + "..."
+    return f" Details: {cleaned}"
+
+
+def _speech_provider_failure(
+    status_code: int,
+    operation: str,
+    detail: str = "",
+) -> JSONResponse:
+    """Map an ElevenLabs HTTP failure into a specific error category and response."""
+    lower = detail.lower()
+    suffix = _format_detail_suffix(detail)
+
+    rate_keywords = (
+        "quota",
+        "rate_limit",
+        "rate limit",
+        "too many requests",
+        "too_many_concurrent_requests",
+        "credit",
+        "character_limit",
+        "billing",
+        "insufficient_funds",
+        "limit_reached",
+    )
+    credential_keywords = (
+        "unauthorized",
+        "unauthenticated",
+        "authentication_error",
+        "invalid_api_key",
+        "api_key",
+        "api key",
+        "missing_permissions",
+        "permission",
+        "credential",
+        "forbidden",
+    )
+    audio_keywords = (
+        "audio",
+        "format",
+        "codec",
+        "mime",
+        "corrupt",
+        "decode",
+        "sample_rate",
+        "bit_rate",
+        "duration",
+        "too_short",
+        "invalid_file",
+        "unsupported_media",
+        "unable_to_decode",
+    )
+    voice_model_keywords = (
+        "voice",
+        "model",
+        "speaker",
+        "not_found",
+        "not found",
+    )
+
+    if status_code in (402, 429) or any(word in lower for word in rate_keywords):
+        error_type = "rate_quota"
+        response_status = status_code if status_code in (402, 429) else 429
+        message = (
+            f"ElevenLabs quota or rate limit was reached (HTTP {status_code}). "
+            f"Check account credits and rate limits.{suffix}"
+        )
+    elif status_code in (401, 403) or any(word in lower for word in credential_keywords):
+        error_type = "credential"
+        response_status = 502
+        message = (
+            f"ElevenLabs rejected the credentials or account permission (HTTP {status_code}). "
+            f"Check ELEVEN_LABS_API_KEY and account access.{suffix}"
+        )
+    elif status_code == 415 or any(word in lower for word in audio_keywords):
+        error_type = "audio_format"
+        response_status = 415
+        message = (
+            f"ElevenLabs rejected the audio format or recording (HTTP {status_code}). "
+            f"Use a valid WebM, MP4/M4A, OGG, WAV, or MP3 recording.{suffix}"
+        )
+    elif status_code == 404 or any(word in lower for word in voice_model_keywords):
+        error_type = "voice_model"
+        response_status = 502
+        message = (
+            f"ElevenLabs could not find or use the configured voice or model (HTTP {status_code}). "
+            f"Check the voice ID and model configuration.{suffix}"
+        )
+    elif status_code in (400, 422):
+        if operation == "voice generation":
+            error_type = "voice_model"
+            response_status = 422
+            message = (
+                f"ElevenLabs rejected the voice or model parameters for {operation} (HTTP {status_code}). "
+                f"Check the voice ID and model configuration.{suffix}"
+            )
+        else:
+            error_type = "audio_format"
+            response_status = 422
+            message = (
+                f"ElevenLabs rejected the audio or transcription request (HTTP {status_code}). "
+                f"Check the audio format and transcription model configuration.{suffix}"
+            )
+    elif status_code >= 500:
+        error_type = "provider"
+        response_status = 503
+        message = f"ElevenLabs is temporarily unavailable (HTTP {status_code}). Try again later.{suffix}"
+    else:
+        error_type = "provider"
+        response_status = 502
+        message = f"ElevenLabs {operation} failed (HTTP {status_code}).{suffix}"
+
+    return JSONResponse(
+        status_code=response_status,
+        content={"error_type": error_type, "error": message},
+    )
+
+
+def _exception_status_and_detail(exc: Exception) -> tuple[Optional[int], str]:
+    candidates = (exc, getattr(exc, "response", None))
+    status_code = None
+    for candidate in candidates:
+        value = getattr(candidate, "status_code", None)
+        if value is None:
+            value = getattr(candidate, "status", None)
+        try:
+            if value is not None:
+                status_code = int(value)
+                break
+        except (TypeError, ValueError):
+            continue
+
+    detail = ""
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        body = getattr(candidate, "body", None)
+        if body is not None:
+            detail = _extract_provider_detail(body)
+            if detail:
+                break
+        json_fn = getattr(candidate, "json", None)
+        if callable(json_fn):
+            try:
+                detail = _extract_provider_detail(json_fn())
+                if detail:
+                    break
+            except Exception:
+                pass
+        text = getattr(candidate, "text", None)
+        if text:
+            detail = _extract_provider_detail(text)
+            if detail:
+                break
+
+    return status_code, detail
+
+
+def _iter_exception_chain(exc: BaseException):
+    seen = set()
+    stack: List[BaseException] = [exc]
+    while stack:
+        current = stack.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        for attr in ("__cause__", "__context__"):
+            nxt = getattr(current, attr, None)
+            if isinstance(nxt, BaseException):
+                stack.append(nxt)
+        last_attempt = getattr(current, "last_attempt", None)
+        if last_attempt is not None:
+            exc_fn = getattr(last_attempt, "exception", None)
+            if callable(exc_fn):
+                try:
+                    inner = exc_fn()
+                    if isinstance(inner, BaseException):
+                        stack.append(inner)
+                except Exception:
+                    pass
+
+
+def _classify_gemini_error(exc: Exception, context: str = "request") -> tuple[int, str, str]:
+    """Classify Gemini/upload exceptions into rate/quota, credential, model, format, or network."""
+    chain = list(_iter_exception_chain(exc))
+    leaf = chain[-1]
+    leaf_text = str(leaf)
+    # Exclude the generic outer wrapper prefix ("... failed or timed out:") from timeout matching.
+    detail_texts = [
+        str(item).replace("failed or timed out:", "failed:")
+        for item in chain
+    ]
+    lower = " ".join(text for text in detail_texts if text).lower()
+    codes = {
+        getattr(item, "code", None) or getattr(item, "status_code", None)
+        for item in chain
+    }
+
+    if (
+        any(isinstance(item, (google_exceptions.ResourceExhausted, google_exceptions.TooManyRequests)) for item in chain)
+        or 429 in codes
+        or any(tok in lower for tok in ("429", "resource_exhausted", "resource exhausted", "quota", "rate limit", "rate_limit", "too many requests"))
+    ):
+        return (
+            429,
+            "rate_quota",
+            "Gemini quota or rate limit was reached. Check your Google AI quota and rate limits, then try again later.",
+        )
+
+    if (
+        any(
+            isinstance(
+                item,
+                (
+                    google_exceptions.Unauthenticated,
+                    google_exceptions.Unauthorized,
+                    google_exceptions.PermissionDenied,
+                    google_exceptions.Forbidden,
+                ),
+            )
+            for item in chain
+        )
+        or 401 in codes
+        or 403 in codes
+        or any(
+            tok in lower
+            for tok in (
+                "api_key_invalid",
+                "api key not valid",
+                "invalid api key",
+                "unauthenticated",
+                "permission_denied",
+                "permission denied",
+                "unauthorized",
+                "forbidden",
+                "status: 401",
+                "status: 403",
+                "http 401",
+                "http 403",
+            )
+        )
+    ):
+        return (
+            502,
+            "credential",
+            "Gemini rejected the credentials or account permission. Check GOOGLE_API_KEY and API access.",
+        )
+
+    if (
+        any(isinstance(item, UnidentifiedImageError) for item in chain)
+        or any(
+            tok in lower
+            for tok in (
+                "unsupported risk image format",
+                "could not decode skin lesion image",
+                "cannot identify image file",
+                "pdf text could not be extracted",
+            )
+        )
+        or (
+            any(isinstance(item, (google_exceptions.InvalidArgument, google_exceptions.BadRequest)) for item in chain)
+            and any(tok in lower for tok in ("image", "mime", "format", "decode", "corrupt", "unable to process input", "unsupported"))
+            and "model" not in lower
+        )
+    ):
+        return (
+            415,
+            "image_format",
+            "The uploaded image or document format could not be processed. Upload a valid PNG, JPG, JPEG, WebP, or PDF file.",
+        )
+
+    if (
+        any(isinstance(item, google_exceptions.NotFound) for item in chain)
+        or 404 in codes
+        or any(tok in lower for tok in ("model_not_found", "not supported for generatecontent", "models/", "invalid model", "unsupported model"))
+        or (
+            any(isinstance(item, (google_exceptions.InvalidArgument, google_exceptions.BadRequest)) for item in chain)
+            and "model" in lower
+        )
+    ):
+        return (
+            502,
+            "model",
+            "Gemini could not find or use the configured model. Check LLM_MODEL in config.py.",
+        )
+
+    if (
+        any(
+            isinstance(
+                item,
+                (
+                    TimeoutError,
+                    asyncio.TimeoutError,
+                    google_exceptions.DeadlineExceeded,
+                    google_exceptions.GatewayTimeout,
+                    httpx.TimeoutException,
+                    requests.Timeout,
+                ),
+            )
+            for item in chain
+        )
+        or any(tok in lower for tok in ("deadline exceeded", "deadline_exceeded", "timed out", "timeout"))
+    ):
+        return (
+            504,
+            "network",
+            f"Timed out while contacting Gemini for {context}. Check your network connection and try again.",
+        )
+
+    if (
+        any(
+            isinstance(
+                item,
+                (
+                    google_exceptions.ServiceUnavailable,
+                    ConnectionError,
+                    httpx.RequestError,
+                    requests.RequestException,
+                ),
+            )
+            or (isinstance(item, OSError) and not isinstance(item, UnidentifiedImageError))
+            for item in chain
+        )
+        or 503 in codes
+        or any(
+            tok in lower
+            for tok in (
+                "service unavailable",
+                "service_unavailable",
+                "connection",
+                "connecterror",
+                "name resolution",
+                "dns",
+                "socket",
+                "network",
+                "transport",
+                "ssl",
+                "reset by peer",
+                "broken pipe",
+                "status: 503",
+                "http 503",
+            )
+        )
+    ):
+        return (
+            503,
+            "network",
+            f"Network error while contacting Gemini for {context}. Check your network connection and try again.",
+        )
+
+    if "no health values could be read" in lower:
+        return (422, "extraction", leaf_text or str(exc))
+
+    return (
+        502,
+        "provider",
+        f"The AI service could not complete this {context} ({type(leaf).__name__}).",
+    )
+
+
 class RiskRequest(BaseModel):
     text: str
 
@@ -107,24 +526,18 @@ async def run_agent_query(query: Union[str, Dict[str, Any]]) -> Dict[str, Any]:
     try:
         return await asyncio.wait_for(
             asyncio.to_thread(process_query, query),
-            timeout=27,
+            timeout=60,
         )
     except TimeoutError as exc:
-        raise HTTPException(
-            status_code=504,
-            detail="The request took too long. Please try again.",
+        raise ProviderRequestError(
+            504,
+            "network",
+            "Timed out while contacting the AI service. Check your network connection and try again.",
         ) from exc
     except Exception as exc:
         traceback.print_exc()
-        if "429" in str(exc) or "quota" in str(exc).lower():
-            raise HTTPException(
-                status_code=503,
-                detail="Gemini request quota is unavailable. Check your Google AI quota and try again later.",
-            ) from exc
-        raise HTTPException(
-            status_code=502,
-            detail="The AI service could not complete this request.",
-        ) from exc
+        status_code, error_type, message = _classify_gemini_error(exc, context="AI request")
+        raise ProviderRequestError(status_code, error_type, message) from exc
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -171,34 +584,49 @@ async def assess_risk_upload(file: UploadFile = File(...)):
     if suffix not in {".pdf", ".png", ".jpg", ".jpeg", ".webp"}:
         return JSONResponse(
             status_code=400,
-            content={"status": "error", "response": "Supported types: PDF, PNG, JPG, JPEG, WebP"},
+            content={"status": "error", "error_type": "file_format", "response": "Supported types: PDF, PNG, JPG, JPEG, WebP"},
         )
     if file.size is not None and file.size > config.api.max_image_upload_size * 1024 * 1024:
         return JSONResponse(
             status_code=413,
-            content={"status": "error", "response": "Uploaded file is too large"},
+            content={"status": "error", "error_type": "file_format", "response": "Uploaded file is too large"},
+        )
+    file_content = await file.read()
+    if len(file_content) > config.api.max_image_upload_size * 1024 * 1024:
+        return JSONResponse(
+            status_code=413,
+            content={"status": "error", "error_type": "file_format", "response": "Uploaded file is too large"},
+        )
+    if not file_content:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "error_type": "file_format", "response": "Uploaded file is empty."},
         )
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
-            temp_file.write(await file.read())
+            temp_file.write(file_content)
             temp_path = temp_file.name
         from risk.file_processing import extract_from_upload
         from risk.service import RiskService
-        from risk.explain import what_if, build_explanation
+        from risk.explain import what_if, build_explanation, format_risk_response
 
         features = await asyncio.to_thread(extract_from_upload, temp_path)
         payload = RiskService().run(features)
         payload["what_if"] = what_if(features, payload["models_ran"])
         payload["explanation"] = await asyncio.to_thread(build_explanation, payload)
-        return {"status": "success", "features": features.model_dump(exclude_none=True), "risk": payload}
-    except RuntimeError as exc:
-        return JSONResponse(status_code=502, content={"status": "error", "response": str(exc)})
+        return {
+            "status": "success",
+            "features": features.model_dump(exclude_none=True),
+            "risk": payload,
+            "response": format_risk_response(payload),
+        }
     except Exception as exc:
         traceback.print_exc()
+        status_code, error_type, message = _classify_gemini_error(exc, context="risk file upload")
         return JSONResponse(
-            status_code=500,
-            content={"status": "error", "response": f"Risk file assessment failed: {type(exc).__name__}: {exc}"},
+            status_code=status_code,
+            content={"status": "error", "error_type": error_type, "response": message},
         )
     finally:
         if temp_path and os.path.exists(temp_path):
@@ -242,6 +670,8 @@ async def chat(
                 print("Skin Lesion Output path does not exist.")
 
         return result
+    except ProviderRequestError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except HTTPException:
         raise
     except Exception as e:
@@ -262,7 +692,8 @@ async def upload_image(
             content={
                 "status": "error",
                 "agent": "System",
-                "response": "Unsupported file type. Allowed formats: PNG, JPG, JPEG"
+                "error_type": "image_format",
+                "response": "Unsupported file type. Allowed formats: PNG, JPG, JPEG",
             }
         )
 
@@ -274,7 +705,19 @@ async def upload_image(
             content={
                 "status": "error",
                 "agent": "System",
-                "response": f"File too large. Maximum size allowed: {config.api.max_image_upload_size}MB"
+                "error_type": "image_format",
+                "response": f"File too large. Maximum size allowed: {config.api.max_image_upload_size}MB",
+            }
+        )
+    if not file_content:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "agent": "System",
+                "error_type": "image_format",
+                "response": "Uploaded image file is empty.",
+                "detail": "Uploaded image file is empty.",
             }
         )
 
@@ -292,6 +735,10 @@ async def upload_image(
         query = {"text": text, "image": file_path}
         response_data = await run_agent_query(query)
         response_text = response_data['messages'][-1].content
+        if isinstance(response_text, list):
+            from risk.explain import normalize_text_content
+
+            response_text = normalize_text_content(response_text)
 
 
         response.set_cookie(key="session_id", value=session_id)
@@ -314,6 +761,17 @@ async def upload_image(
                 print("Skin Lesion Output path does not exist.")
 
         return result
+    except ProviderRequestError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "status": "error",
+                "agent": "System",
+                "error_type": exc.error_type,
+                "response": exc.message,
+                "detail": exc.message,
+            },
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -372,93 +830,119 @@ async def transcribe_audio(audio: UploadFile = File(...)):
     if not config.speech.eleven_labs_api_key:
         return JSONResponse(
             status_code=503,
-            content={"error": "Speech recognition is not configured. Check the ElevenLabs API key."}
+            content={
+                "error_type": "credential",
+                "error": "Speech recognition is not configured. Check the ElevenLabs API key.",
+            }
         )
-    if not audio.filename:
+    suffix = Path(audio.filename or "").suffix.lower()
+    if suffix not in {".webm", ".m4a", ".mp4", ".ogg", ".wav", ".mp3"}:
         return JSONResponse(
-            status_code=400,
-            content={"error": "No audio file selected"}
+            status_code=415,
+            content={
+                "error_type": "audio_format",
+                "error": "Unsupported recording format. Record audio as WebM, MP4/M4A, OGG, WAV, or MP3.",
+            }
         )
 
+    temp_paths = []
     try:
-
         os.makedirs(SPEECH_DIR, exist_ok=True)
-        temp_audio = f"./{SPEECH_DIR}/speech_{uuid.uuid4()}.webm"
-
-
+        temp_audio = str(Path(SPEECH_DIR) / f"speech_{uuid.uuid4()}{suffix}")
+        temp_paths.append(temp_audio)
         audio_content = await audio.read()
         with open(temp_audio, "wb") as f:
             f.write(audio_content)
-
-
         file_size = os.path.getsize(temp_audio)
-        print(f"Received audio file size: {file_size} bytes")
-
         if file_size == 0:
             return JSONResponse(
                 status_code=400,
-                content={"error": "Received empty audio file"}
+                content={"error_type": "audio_format", "error": "Received empty audio file"}
             )
 
-
-        mp3_path = f"./{SPEECH_DIR}/speech_{uuid.uuid4()}.mp3"
-
+        mp3_path = str(Path(SPEECH_DIR) / f"speech_{uuid.uuid4()}.mp3")
+        temp_paths.append(mp3_path)
         try:
-
-            audio = AudioSegment.from_file(temp_audio)
-            audio.export(mp3_path, format="mp3")
-
-
-            mp3_size = os.path.getsize(mp3_path)
-            print(f"Converted MP3 file size: {mp3_size} bytes")
-
-            with open(mp3_path, "rb") as mp3_file:
-                audio_data = mp3_file.read()
-            print(f"Converted audio file into byte array successfully!")
-
-            speech_client = ElevenLabs(
-                api_key=config.speech.eleven_labs_api_key,
-                timeout=15,
-            )
-            transcription = speech_client.speech_to_text.convert(
-                file=audio_data,
-                model_id="scribe_v1",
-                tag_audio_events=True,
-                language_code="eng",
-                diarize=True,
+            audio_segment = AudioSegment.from_file(temp_audio)
+            audio_segment.export(mp3_path, format="mp3")
+        except Exception:
+            LOGGER.exception("Could not decode or convert uploaded speech audio")
+            return JSONResponse(
+                status_code=415,
+                content={
+                    "error_type": "audio_format",
+                    "error": (
+                        "The recording could not be decoded as valid audio. Check the audio format "
+                        "and FFmpeg installation, then try recording again."
+                    )
+                },
             )
 
+        with open(mp3_path, "rb") as mp3_file:
+            audio_data = mp3_file.read()
 
-            try:
-                os.remove(temp_audio)
-                os.remove(mp3_path)
-                print(f"Deleted temp files: {temp_audio}, {mp3_path}")
-            except Exception as e:
-                print(f"Could not delete file: {e}")
-
-            if transcription.text:
-                return {"transcript": transcription.text}
-            else:
-                return JSONResponse(
-                    status_code=500,
-                    content={"error": f"API error: {transcription}", "details": transcription.text}
-                )
-
-        except Exception as e:
-            traceback.print_exc()
-            print(f"Speech recognition failed: {type(e).__name__}")
+        speech_client = ElevenLabs(
+            api_key=config.speech.eleven_labs_api_key,
+            timeout=15,
+        )
+        transcription = speech_client.speech_to_text.convert(
+            file=audio_data,
+            model_id="scribe_v1",
+            tag_audio_events=True,
+            language_code="eng",
+            diarize=True,
+        )
+        transcript = getattr(transcription, "text", None)
+        if transcript:
+            return {"transcript": transcript}
+        return JSONResponse(
+            status_code=502,
+            content={
+                "error_type": "provider",
+                "error": "ElevenLabs returned an empty transcript. Try speaking more clearly.",
+            }
+        )
+    except Exception as exc:
+        status_code, detail = _exception_status_and_detail(exc)
+        if status_code is not None:
+            LOGGER.warning("ElevenLabs transcription failed with HTTP %s: %s", status_code, detail)
+            return _speech_provider_failure(status_code, "transcription", detail=detail)
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException, requests.Timeout)):
+            LOGGER.exception("ElevenLabs transcription timed out")
+            return JSONResponse(
+                status_code=504,
+                content={
+                    "error_type": "network",
+                    "error": "Speech transcription timed out while contacting ElevenLabs. Check your network connection and try again.",
+                },
+            )
+        if isinstance(exc, (httpx.RequestError, requests.RequestException, ConnectionError, OSError)):
+            LOGGER.exception("Network error contacting ElevenLabs for transcription (%s)", type(exc).__name__)
             return JSONResponse(
                 status_code=503,
-                content={"error": "Speech recognition is unavailable. Check the ElevenLabs key or quota."}
+                content={
+                    "error_type": "network",
+                    "error": (
+                        f"Network error while contacting ElevenLabs for transcription ({type(exc).__name__}). "
+                        "Check your network connection and try again."
+                    ),
+                },
             )
-
-    except Exception as e:
-        traceback.print_exc()
-        print(f"Speech transcription failed: {type(e).__name__}")
+        LOGGER.exception("Speech transcription failed (%s)", type(exc).__name__)
         return JSONResponse(
-            status_code=503,
-            content={"error": "Speech recognition is unavailable. Check the ElevenLabs key or quota."}
+            status_code=500,
+            content={
+                "error_type": "server",
+                "error": f"Unexpected speech transcription failure ({type(exc).__name__}).",
+            }
         )
+    finally:
+        for temp_path in temp_paths:
+            try:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+            except OSError:
+                LOGGER.warning("Could not remove temporary speech file: %s", temp_path)
 
 @app.post("/generate-speech")
 async def generate_speech(request: SpeechRequest):
@@ -466,16 +950,24 @@ async def generate_speech(request: SpeechRequest):
     if not config.speech.eleven_labs_api_key:
         return JSONResponse(
             status_code=503,
-            content={"error": "Voice generation is not configured. Check the ElevenLabs API key."}
+            content={
+                "error_type": "credential",
+                "error": "Voice generation is not configured. Check the ElevenLabs API key.",
+            }
         )
     try:
-        text = request.text
-        selected_voice_id = request.voice_id or config.speech.eleven_labs_voice_id
+        text = request.text.strip()
+        selected_voice_id = (request.voice_id or config.speech.eleven_labs_voice_id or "").strip()
 
         if not text:
             return JSONResponse(
                 status_code=400,
-                content={"error": "Text is required"}
+                content={"error_type": "validation", "error": "Text is required"}
+            )
+        if not selected_voice_id:
+            return JSONResponse(
+                status_code=400,
+                content={"error_type": "voice_model", "error": "ElevenLabs voice ID is not configured."}
             )
 
 
@@ -503,14 +995,22 @@ async def generate_speech(request: SpeechRequest):
         )
 
         if response.status_code != 200:
+            _, detail = _exception_status_and_detail(response)
+            LOGGER.warning("ElevenLabs voice generation failed with HTTP %s: %s", response.status_code, detail)
+            return _speech_provider_failure(response.status_code, "voice generation", detail=detail)
+        if not response.content:
+            LOGGER.warning("ElevenLabs returned an empty audio response")
             return JSONResponse(
-                status_code=503,
-                content={"error": "Voice generation is unavailable. Check the ElevenLabs key or quota."}
+                status_code=502,
+                content={
+                    "error_type": "provider",
+                    "error": "ElevenLabs returned no audio. Check the voice configuration and try again.",
+                }
             )
 
 
         os.makedirs(SPEECH_DIR, exist_ok=True)
-        temp_audio_path = f"./{SPEECH_DIR}/{uuid.uuid4()}.mp3"
+        temp_audio_path = str(Path(SPEECH_DIR) / f"{uuid.uuid4()}.mp3")
         with open(temp_audio_path, "wb") as f:
             f.write(response.content)
 
@@ -521,14 +1021,30 @@ async def generate_speech(request: SpeechRequest):
             filename="generated_speech.mp3"
         )
 
-    except Exception as e:
-        if isinstance(e, requests.RequestException):
-            traceback.print_exc()
-            return JSONResponse(
-                status_code=503,
-                content={"error": "Voice generation is unavailable. Check the ElevenLabs key or quota."}
-            )
-        raise HTTPException(status_code=500, detail="Voice generation failed.") from e
+    except requests.Timeout:
+        LOGGER.exception("ElevenLabs voice generation timed out")
+        return JSONResponse(
+            status_code=504,
+            content={
+                "error_type": "network",
+                "error": "Voice generation timed out while contacting ElevenLabs. Check your network connection and try again.",
+            }
+        )
+    except requests.RequestException as exc:
+        LOGGER.exception("Could not connect to ElevenLabs for voice generation")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error_type": "network",
+                "error": (
+                    f"Could not connect to ElevenLabs for voice generation ({type(exc).__name__}). "
+                    "Check your network connection and try again."
+                ),
+            }
+        )
+    except Exception as exc:
+        LOGGER.exception("Unexpected voice generation failure (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Voice generation failed.") from exc
 
 
 @app.exception_handler(413)

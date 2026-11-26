@@ -31,7 +31,15 @@ def extract_from_upload(file_path: str):
     suffix = Path(file_path).suffix.lower()
     if suffix == ".pdf":
         text = text_from_pdf(file_path)
-        return extract_features(text)
-    if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
-        return extract_features_from_image(file_path)
-    raise RuntimeError("Supported file types are PDF, PNG, JPG, JPEG, and WebP")
+        features = extract_features(text)
+    elif suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+        features = extract_features_from_image(file_path)
+    else:
+        raise RuntimeError("Supported file types are PDF, PNG, JPG, JPEG, and WebP")
+
+    if not features.model_dump(exclude_none=True):
+        raise RuntimeError(
+            "No health values could be read from this file. Upload a clearer, well-lit "
+            "image of the report or type the values with their units."
+        )
+    return features

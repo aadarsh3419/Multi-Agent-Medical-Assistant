@@ -114,6 +114,8 @@ class SkinLesionSegmentation:
         """Segment lesion in an image and return overlaid visualization."""
         try:
             img = cv2.imread(image_path, cv2.IMREAD_COLOR)
+            if img is None:
+                raise ValueError("Could not decode skin lesion image file.")
             img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB) / 255.0
             img_resized = cv2.resize(img, (256, 256))
             img_tensor = torch.Tensor(img_resized).unsqueeze(0).permute(0, 3, 1, 2).to(self.device)

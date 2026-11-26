@@ -34,6 +34,16 @@ class PatientFeatures(BaseModel):
     packed_cell_volume: Optional[float] = Field(default=None, ge=10, le=70)
     wbcc: Optional[float] = Field(default=None, ge=1000, le=30000)
     rbcc: Optional[float] = Field(default=None, ge=1, le=8)
+    urine_volume_ml: Optional[float] = Field(default=None, ge=0, le=10000)
+    urine_colour: Optional[str] = None
+    urine_appearance: Optional[str] = None
+    urine_reaction: Optional[str] = None
+    urine_sugar_result: Optional[str] = None
+    urine_albumin_result: Optional[str] = None
+    urine_phosphates_result: Optional[str] = None
+    urine_pus_cells_per_hpf: Optional[str] = None
+    urine_epithelial_cells_per_hpf: Optional[str] = None
+    urine_casts_result: Optional[str] = None
     htn: Optional[Literal["yes", "no"]] = None
     dm: Optional[Literal["yes", "no"]] = None
     cad: Optional[Literal["yes", "no"]] = None

@@ -31,6 +31,11 @@ Rules:
 - Convert height to cm and weight to kg.
 - If a unit is unclear, leave that value null.
 - Preserve lab categories exactly when stated.
+- For urine reports, preserve qualitative results in the urine_*_result fields.
+- Never convert qualitative results such as "+", "++", "+++", or "faint trace"
+  into numeric albumin or sugar model inputs.
+- Keep urine cells as printed in the urine_pus_cells_per_hpf and
+  urine_epithelial_cells_per_hpf fields; do not convert ranges to single numbers.
 - For blood pressure "150/95", set ap_hi=150 and ap_lo=95.
 - Use glucose_mg_dl for diabetes, stroke, and cardio model inputs.
 - Return smoke as a boolean when smoking is stated; the stroke adapter maps it to the model's smoking category.
@@ -89,16 +94,30 @@ def extract_features_from_image(image_path: str) -> PatientFeatures:
         raise RuntimeError("Unsupported risk image format")
     with open(image_path, "rb") as image_file:
         encoded = base64.b64encode(image_file.read()).decode("ascii")
+    image_prompt = (
+        "Read the attached lab report image and extract clearly legible health measurements "
+        "and their printed units, including clearly readable urine examination results. "
+        "Do not diagnose or infer values. Leave cropped, blurry, or unit-unclear values null. "
+        "If this is not a lab report or contains no readable "
+        "health measurements, return null for unknown fields.\n\n"
+        + EXTRACTION_PROMPT.format(text="The report is shown in the attached image.")
+    )
     message = HumanMessage(content=[
-        {"type": "text", "text": EXTRACTION_PROMPT.format(text="The value text is in the attached image.")},
+        {"type": "text", "text": image_prompt},
         {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{encoded}"}},
     ])
     try:
         structured = llm.with_structured_output(PatientFeatures)
         extracted = structured.invoke([message])
         if isinstance(extracted, PatientFeatures):
-            return extracted
-        return PatientFeatures.model_validate(extracted)
+            features = extracted
+        else:
+            features = PatientFeatures.model_validate(extracted)
+        LOGGER.info(
+            "Image extraction produced %d non-null health fields",
+            len(features.model_dump(exclude_none=True)),
+        )
+        return features
     except Exception as exc:
         LOGGER.exception("Gemini image extraction failed")
         raise RuntimeError(f"Gemini image extraction failed or timed out: {type(exc).__name__}: {exc}") from exc

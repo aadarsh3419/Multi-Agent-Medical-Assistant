@@ -21,3 +21,7 @@ This module provides screening estimates from four existing machine-learning mod
 - Cardio requires age, gender, height, weight, systolic and diastolic pressure, cholesterol, and glucose. Missing smoke, alcohol, and active values use 0, 0, and 1 and are reported.
 
 All model predictions should be interpreted as educational screening estimates and reviewed by a clinician.
+
+## Lab report uploads
+
+The chat UI's **Report** attachment sends PDF and image files to `POST /api/risk/upload`. PDFs are parsed with the existing Docling OCR flow; PNG, JPG, JPEG, and WebP files are sent to the Gemini structured extractor as multimodal input. Extracted values are shown alongside the per-model results so the user can check them against the report. Qualitative urine results are preserved as report observations and are not converted into numeric CKD model inputs. If no values can be read, the app asks for a clearer image or for the values to be typed. The paperclip attachment remains the separate medical-image diagnosis/classification path.

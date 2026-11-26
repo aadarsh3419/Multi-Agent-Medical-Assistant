@@ -4,7 +4,10 @@ import base64
 from mimetypes import guess_type
 
 from typing import TypedDict
+from langchain_core.exceptions import OutputParserException
 from langchain_core.output_parsers import JsonOutputParser
+
+from risk.explain import normalize_text_content
 
 class ClassificationDecision(TypedDict):
     """Output structure for the decision agent."""
@@ -58,11 +61,11 @@ class ImageClassifier:
 
 
         response = self.vision_model.invoke(vision_prompt)
+        response_text = normalize_text_content(getattr(response, "content", response))
 
         try:
-
-            response_json = self.json_parser.parse(response.content)
+            response_json = self.json_parser.parse(response_text)
             return response_json
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, OutputParserException, ValueError, TypeError):
             print("[ImageAnalyzer] Warning: Response was not valid JSON.")
             return {"image_type": "unknown", "reasoning": "Invalid JSON response", "confidence": 0.0}
