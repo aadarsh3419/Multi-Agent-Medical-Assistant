@@ -188,7 +188,7 @@ def format_risk_response(payload: Dict) -> str:
             )
             if disease == "diabetes" and result.get("imputed_by_model"):
                 lines.append(
-                    "- Imputed by the model: "
+                    "  - Imputed by the model: "
                     + ", ".join(result["imputed_by_model"])
                     + "."
                 )
@@ -202,7 +202,7 @@ def format_risk_response(payload: Dict) -> str:
                 reason = "kidney lab results incomplete"
             lines.append(f"- **{label}**: skipped — {reason}.")
 
-    lines.extend(["", "**What if**", "| Disease | Feature | Change | New risk | Difference |", "|---|---|---:|---:|---:|"])
+    lines.extend(["", "**What if**"])
     what_if = payload.get("what_if", {})
     table_rows = []
     for disease in ("diabetes", "stroke", "cardio", "ckd"):
@@ -224,13 +224,13 @@ def format_risk_response(payload: Dict) -> str:
                 if round(delta, 1) == 0:
                     continue
                 table_rows.append(
-                    f"| {DISEASE_LABELS[disease]} | {field_label} | {percent} "
-                    f"| {probability:.1f}% | {delta:+.1f} pp |"
+                    f"- {DISEASE_LABELS[disease]}, {field_label} {percent}: "
+                    f"{probability:.1f}% ({delta:+.1f} pp)"
                 )
     if table_rows:
         lines.extend(table_rows)
     else:
-        lines.append("| No non-zero estimates | - | - | - | - |")
+        lines.append("- No non-zero estimates for the current model inputs.")
 
     lines.extend(["", "**Missing fields**"])
     missing_lines = []

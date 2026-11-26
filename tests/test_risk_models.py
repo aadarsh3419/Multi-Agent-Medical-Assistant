@@ -368,9 +368,8 @@ def test_chat_path_handles_mocked_risk_extractor(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["agent"] == "RISK_AGENT"
-    assert "Simple risk explanation." in response.json()["response"]
-    assert "Diabetes:" in response.json()["response"]
-    assert "Cardio:" in response.json()["response"]
+    assert "**Diabetes**:" in response.json()["response"]
+    assert "**Cardio**:" in response.json()["response"]
 
 
 def test_explanation_is_always_a_string():
@@ -455,11 +454,75 @@ def test_chat_risk_response_lists_computed_results_and_supported_what_if_fields(
         "explanation": "Computed using the provided values.",
     })
 
-    assert "Diabetes: medium risk (60.0%)." in response
-    assert "Stroke: skipped — missing required fields: heart_disease." in response
-    assert "Cardio: low risk (22.4%)." in response
-    assert "Cardio if weight changes — +10%: 25.0% (+2.6 points)" in response
+    assert "**Diabetes**: medium risk (60.0%)." in response
+    assert "**Stroke**: skipped — missing required fields: heart_disease." in response
+    assert "**Cardio**: low risk (22.4%)." in response
+    assert "- Cardio, weight +10%: 25.0% (+2.6 pp)" in response
     assert "age_years" not in response
+
+
+def test_chat_what_if_filters_unused_and_zero_change_features():
+    from risk.explain import format_risk_response
+
+    response = format_risk_response({
+        "results": {
+            "diabetes": {
+                "risk_band": "low",
+                "probability": 0.2,
+                "imputed_by_model": ["Insulin", "SkinThickness"],
+            },
+        },
+        "models_skipped": [],
+        "what_if": {
+            "diabetes": {
+                "changes": {
+                    "glucose_mg_dl": {
+                        "+10%": {"probability": 0.2, "probability_change": 0.0},
+                        "+20%": {"probability": 0.25, "probability_change": 0.05},
+                    },
+                    "ap_lo": {
+                        "+10%": {"probability": 0.22, "probability_change": 0.02},
+                    },
+                    "ap_hi": {
+                        "+20%": {"probability": 0.8, "probability_change": 0.6},
+                    },
+                    "cholesterol_mg_dl": {
+                        "+20%": {"probability": 0.8, "probability_change": 0.6},
+                    },
+                },
+            },
+        },
+    })
+
+    assert "- Diabetes, glucose +20%: 25.0% (+5.0 pp)" in response
+    assert "- Diabetes, glucose +10%" not in response
+    assert "- Diabetes, diastolic BP +10%:" in response
+    assert "systolic BP" not in response
+    assert "cholesterol" not in response
+    assert "Imputed by the model: Insulin, SkinThickness." in response
+    assert response.index("**Missing fields**") < response.index("**Disclaimer**")
+
+
+def test_chat_format_places_single_kidney_followup_at_the_end():
+    from risk.explain import format_risk_response
+
+    response = format_risk_response({
+        "results": {},
+        "models_skipped": [
+            {
+                "disease": "ckd",
+                "reason": "missing required fields",
+                "missing": ["albumin", "serum_creatinine"],
+            },
+        ],
+        "what_if": {},
+    })
+
+    assert response.endswith(
+        "For kidney screening, please share a lab report (upload) or the values: "
+        "creatinine, hemoglobin, urea, albumin."
+    )
+    assert "albumin, serum_creatinine" not in response
 
 
 def test_all_risk_models_are_loaded_during_app_initialization():
@@ -534,8 +597,8 @@ def test_chat_extractor_receives_full_message_and_keeps_age_and_gender(monkeypat
 
     assert response.status_code == 200
     assert response.json()["agent"] == "RISK_AGENT"
-    assert "Diabetes:" in response.json()["response"]
-    assert "Cardio:" in response.json()["response"]
+    assert "**Diabetes**:" in response.json()["response"]
+    assert "**Cardio**:" in response.json()["response"]
     assert "55.0" in caplog.text
     assert "'gender': 'female'" in caplog.text
     extraction_prompt = structured_llm.invoke.call_args.args[0]
