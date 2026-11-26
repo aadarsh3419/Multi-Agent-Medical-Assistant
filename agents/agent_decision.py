@@ -6,6 +6,7 @@ It dynamically routes user queries to the appropriate agent based on content and
 """
 
 import json
+import logging
 from typing import Dict, List, Optional, Any, Literal, TypedDict, Union, Annotated
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, BaseMessage
 from langchain_core.prompts import ChatPromptTemplate
@@ -421,17 +422,16 @@ def create_agent_graph():
         try:
             from risk.extractor import extract_features
             from risk.service import RiskService
-            from risk.explain import what_if, explain_with_gemini
+            from risk.explain import what_if, format_risk_response
 
             features = extract_features(text)
+            logging.getLogger(__name__).info(
+                "Extracted risk PatientFeatures: %s",
+                features.model_dump(exclude_none=True),
+            )
             payload = RiskService().run(features)
             payload["what_if"] = what_if(features, payload["models_ran"])
-            payload["explanation"] = explain_with_gemini(payload)
-            response = AIMessage(
-                content=payload["explanation"]
-                + "\n\nExtracted values: "
-                + str(features.model_dump(exclude_none=True))
-            )
+            response = AIMessage(content=format_risk_response(payload))
         except Exception as exc:
             response = AIMessage(
                 content=f"Risk assessment could not complete: {type(exc).__name__}: {exc}. "
@@ -661,6 +661,8 @@ def create_agent_graph():
 
     def apply_output_guardrails(state: AgentState) -> AgentState:
         """Apply output guardrails to the generated response."""
+        if state.get("agent_name") == "RISK_AGENT":
+            return state
         output = state["output"]
         current_input = state["current_input"]
 
@@ -669,6 +671,10 @@ def create_agent_graph():
             return state
 
         output_text = output if isinstance(output, str) else output.content
+        if isinstance(output_text, list):
+            from risk.explain import normalize_text_content
+
+            output_text = normalize_text_content(output_text)
 
 
         if "Human Validation Required" in output_text:

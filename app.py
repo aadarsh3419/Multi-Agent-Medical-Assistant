@@ -39,12 +39,14 @@ from elevenlabs.client import ElevenLabs
 
 from config import Config
 from agents.agent_decision import process_query
+from risk.registry import REGISTRY as RISK_MODEL_REGISTRY
 
 
 config = Config()
 
 
 app = FastAPI(title="Multi-Agent Medical Chatbot", version="2.0")
+app.state.risk_model_registry = RISK_MODEL_REGISTRY
 
 
 UPLOAD_FOLDER = "uploads/backend"
@@ -142,12 +144,12 @@ async def assess_risk(request: RiskRequest):
     try:
         from risk.extractor import extract_features
         from risk.service import RiskService
-        from risk.explain import what_if, explain_with_gemini
+        from risk.explain import what_if, build_explanation
 
         features = await asyncio.to_thread(extract_features, request.text)
         payload = RiskService().run(features)
         payload["what_if"] = what_if(features, payload["models_ran"])
-        payload["explanation"] = await asyncio.to_thread(explain_with_gemini, payload)
+        payload["explanation"] = await asyncio.to_thread(build_explanation, payload)
         return {"status": "success", "features": features.model_dump(exclude_none=True), "risk": payload}
     except RuntimeError as exc:
         return JSONResponse(
@@ -183,12 +185,12 @@ async def assess_risk_upload(file: UploadFile = File(...)):
             temp_path = temp_file.name
         from risk.file_processing import extract_from_upload
         from risk.service import RiskService
-        from risk.explain import what_if, explain_with_gemini
+        from risk.explain import what_if, build_explanation
 
         features = await asyncio.to_thread(extract_from_upload, temp_path)
         payload = RiskService().run(features)
         payload["what_if"] = what_if(features, payload["models_ran"])
-        payload["explanation"] = await asyncio.to_thread(explain_with_gemini, payload)
+        payload["explanation"] = await asyncio.to_thread(build_explanation, payload)
         return {"status": "success", "features": features.model_dump(exclude_none=True), "risk": payload}
     except RuntimeError as exc:
         return JSONResponse(status_code=502, content={"status": "error", "response": str(exc)})
@@ -216,6 +218,10 @@ async def chat(
     try:
         response_data = await run_agent_query(request.query)
         response_text = response_data['messages'][-1].content
+        if isinstance(response_text, list):
+            from risk.explain import normalize_text_content
+
+            response_text = normalize_text_content(response_text)
 
 
         response.set_cookie(key="session_id", value=session_id)

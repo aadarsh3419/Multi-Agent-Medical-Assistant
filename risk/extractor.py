@@ -1,6 +1,7 @@
 import base64
 import logging
 import os
+import re
 from mimetypes import guess_type
 from typing import Optional
 
@@ -13,6 +14,13 @@ from .schema import PatientFeatures
 
 LOGGER = logging.getLogger(__name__)
 
+AGE_PATTERNS = (
+    re.compile(r"\b(\d{1,3})\s*saal\b", re.IGNORECASE),
+    re.compile(r"\b(\d{1,3})\s*years?\b", re.IGNORECASE),
+    re.compile(r"\bage\s*[:=]?\s*(\d{1,3})\b", re.IGNORECASE),
+    re.compile(r"\bumar\s*[:=]?\s*(\d{1,3})\b", re.IGNORECASE),
+)
+
 
 EXTRACTION_PROMPT = """Extract health values only from the supplied text or image.
 Rules:
@@ -23,6 +31,10 @@ Rules:
 - Convert height to cm and weight to kg.
 - If a unit is unclear, leave that value null.
 - Preserve lab categories exactly when stated.
+- For blood pressure "150/95", set ap_hi=150 and ap_lo=95.
+- Use glucose_mg_dl for diabetes, stroke, and cardio model inputs.
+- Return smoke as a boolean when smoking is stated; the stroke adapter maps it to the model's smoking category.
+- Do not return derived hypertension or duplicate blood-pressure/glucose fields.
 - Return a structured PatientFeatures object.
 
 Text:
@@ -41,11 +53,30 @@ def make_extractor_llm():
     )
 
 
+def _apply_age_fallback(text: str, features: PatientFeatures) -> PatientFeatures:
+    if features.age_years is not None:
+        return features
+    for pattern in AGE_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            age = float(match.group(1))
+            LOGGER.info("Using regex age fallback for extracted age_years=%s", age)
+            values = features.model_dump()
+            values["age_years"] = age
+            return PatientFeatures.model_validate(values)
+    return features
+
+
 def extract_features(text: str) -> PatientFeatures:
     llm = make_extractor_llm()
     try:
         structured = llm.with_structured_output(PatientFeatures)
-        return structured.invoke(EXTRACTION_PROMPT.format(text=text))
+        extracted = structured.invoke(EXTRACTION_PROMPT.format(text=text))
+        if isinstance(extracted, PatientFeatures):
+            features = extracted
+        else:
+            features = PatientFeatures.model_validate(extracted)
+        return _apply_age_fallback(text, features)
     except Exception as exc:
         LOGGER.exception("Gemini extraction failed")
         raise RuntimeError(f"Gemini extraction failed or timed out: {type(exc).__name__}: {exc}") from exc
@@ -64,7 +95,10 @@ def extract_features_from_image(image_path: str) -> PatientFeatures:
     ])
     try:
         structured = llm.with_structured_output(PatientFeatures)
-        return structured.invoke([message])
+        extracted = structured.invoke([message])
+        if isinstance(extracted, PatientFeatures):
+            return extracted
+        return PatientFeatures.model_validate(extracted)
     except Exception as exc:
         LOGGER.exception("Gemini image extraction failed")
         raise RuntimeError(f"Gemini image extraction failed or timed out: {type(exc).__name__}: {exc}") from exc

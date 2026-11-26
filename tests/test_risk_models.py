@@ -1,4 +1,5 @@
 from pathlib import Path
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,7 +21,7 @@ def test_cardio_known_row():
         ap_hi=120,
         ap_lo=80,
         cholesterol_mg_dl=180,
-        glucose_mg_dl_cardio=90,
+        glucose_mg_dl=90,
         smoke=False,
         alco=False,
         active=True,
@@ -43,18 +44,19 @@ def test_diabetes_missing_required_is_reported():
     )
     assert "glucose_mg_dl" in diabetes["missing"]
     assert "bmi" in diabetes["missing"]
-    assert "blood_pressure_diastolic" in diabetes["missing"]
+    assert "ap_lo" in diabetes["missing"]
 
 
 def test_stroke_baseline_dummies():
     features = PatientFeatures(
         age_years=60,
-        avg_glucose_level_mg_dl=100,
+        ap_hi=120,
+        ap_lo=80,
+        glucose_mg_dl=100,
         bmi=25,
-        hypertension=False,
         heart_disease=False,
         gender="female",
-        smoking_status="Unknown",
+        smoke=False,
     )
     frame, details, _ = adapt_stroke(features)
     assert frame.columns.tolist() == [
@@ -71,7 +73,8 @@ def test_stroke_baseline_dummies():
 def test_ckd_columns_and_missing_skip():
     features = PatientFeatures(
         age_years=55,
-        bp_mmHg=80,
+        ap_hi=120,
+        ap_lo=80,
         serum_creatinine=1.1,
         hemoglobin=14,
         blood_urea=40,
@@ -95,7 +98,7 @@ def test_ckd_columns_and_missing_skip():
                 age_years=45,
                 pregnancies=2,
                 glucose_mg_dl=110,
-                blood_pressure_diastolic=80,
+                ap_lo=80,
                 bmi=27,
             ),
         ),
@@ -103,19 +106,21 @@ def test_ckd_columns_and_missing_skip():
             "stroke",
             PatientFeatures(
                 age_years=65,
-                avg_glucose_level_mg_dl=105,
+                ap_hi=120,
+                ap_lo=80,
+                glucose_mg_dl=105,
                 bmi=27,
-                hypertension=False,
                 heart_disease=False,
                 gender="female",
-                smoking_status="never smoked",
+                smoke=False,
             ),
         ),
         (
             "ckd",
             PatientFeatures(
                 age_years=55,
-                bp_mmHg=80,
+                ap_hi=120,
+                ap_lo=80,
                 serum_creatinine=1.1,
                 hemoglobin=14,
                 blood_urea=40,
@@ -136,20 +141,15 @@ def test_what_if_twenty_percent_glucose_returns_for_every_runnable_model():
         age_years=50,
         gender="female",
         pregnancies=2,
-        glucose_mg_dl=110,
-        avg_glucose_level_mg_dl=105,
-        blood_pressure_diastolic=80,
+        glucose_mg_dl=105,
         bmi=27,
         height_cm=165,
         weight_kg=70,
         ap_hi=120,
         ap_lo=80,
         cholesterol_mg_dl=180,
-        glucose_mg_dl_cardio=90,
         heart_disease=False,
-        hypertension=False,
-        smoking_status="never smoked",
-        bp_mmHg=80,
+        smoke=False,
         serum_creatinine=1.1,
         hemoglobin=14,
         blood_urea=40,
@@ -162,6 +162,8 @@ def test_what_if_twenty_percent_glucose_returns_for_every_runnable_model():
     for disease in payload["models_ran"]:
         assert disease in changes
         assert changes[disease]["changes"]
+        assert "age_years" not in changes[disease]["changes"]
+        assert "height_cm" not in changes[disease]["changes"]
         assert any(
             "+20%" in field_changes
             for field_changes in changes[disease]["changes"].values()
@@ -211,3 +213,357 @@ def test_missing_model_file_disables_only_that_disease(tmp_path):
     assert "ckd" in registry.models
     assert "cardio" in registry.models
     assert "diabetes" in registry.errors
+
+
+def _extract_from_mocked_llm(text):
+    mock_llm = MagicMock()
+    mock_structured_llm = MagicMock()
+    features_by_text = {
+        "55 saal female, BP 150/95, glucose 180, height 160 cm, weight 80 kg, cholesterol 250":
+            PatientFeatures(
+                age_years=55,
+                gender="female",
+                ap_hi=150,
+                ap_lo=95,
+                glucose_mg_dl=180,
+                height_cm=160,
+                weight_kg=80,
+                cholesterol_mg_dl=250,
+            ),
+    }
+    mock_structured_llm.invoke.return_value = features_by_text.get(
+        text,
+        PatientFeatures(
+            age_years=55,
+            gender="female",
+            ap_hi=150,
+            ap_lo=95,
+            glucose_mg_dl=180,
+            height_cm=160,
+            weight_kg=80,
+            cholesterol_mg_dl=250,
+            heart_disease=False,
+            smoke=False,
+        ),
+    )
+    mock_llm.with_structured_output.return_value = mock_structured_llm
+    with patch("risk.extractor.make_extractor_llm", return_value=mock_llm):
+        from risk.extractor import extract_features
+
+        return extract_features(text)
+
+
+def test_lab_text_runs_cardio_and_diabetes():
+    text = "55 saal female, BP 150/95, glucose 180, height 160 cm, weight 80 kg, cholesterol 250"
+    features = _extract_from_mocked_llm(text)
+    payload = RiskService().run(features)
+
+    assert "cardio" in payload["models_ran"]
+    assert "diabetes" in payload["models_ran"]
+
+
+def test_lab_text_with_heart_and_smoking_runs_stroke_too():
+    text = (
+        "55 saal female, BP 150/95, glucose 180, height 160 cm, weight 80 kg, "
+        "cholesterol 250, no heart disease, non-smoker"
+    )
+    features = _extract_from_mocked_llm(text)
+    payload = RiskService().run(features)
+
+    assert "cardio" in payload["models_ran"]
+    assert "diabetes" in payload["models_ran"]
+    assert "stroke" in payload["models_ran"]
+
+
+def test_exact_extractor_output_runs_cardio_diabetes_and_stroke():
+    extracted_output = {
+        "age_years": 55,
+        "gender": "female",
+        "height_cm": 160,
+        "weight_kg": 80,
+        "glucose_mg_dl": 180,
+        "ap_hi": 150,
+        "ap_lo": 95,
+        "heart_disease": False,
+        "cholesterol_mg_dl": 250,
+        "smoke": False,
+    }
+    mock_llm = MagicMock()
+    mock_structured_llm = MagicMock()
+    mock_structured_llm.invoke.return_value = extracted_output
+    mock_llm.with_structured_output.return_value = mock_structured_llm
+    with patch("risk.extractor.make_extractor_llm", return_value=mock_llm):
+        from risk.extractor import extract_features
+
+        features = extract_features("55-year-old woman with BP 150/95 and listed results")
+
+    diabetes_frame, _, _ = adapt_diabetes(features)
+    stroke_frame, _, _ = adapt_stroke(features)
+    ckd_frame, _, _ = adapt_ckd(features)
+    cardio_frame, _, _ = adapt_cardio(features)
+    assert diabetes_frame.loc[0, "BloodPressure"] == 95
+    assert stroke_frame.loc[0, "hypertension"] == 1
+    assert stroke_frame.loc[0, "avg_glucose_level"] == 180
+    assert stroke_frame.loc[0, "smoking_status_never smoked"] == 1
+    assert ckd_frame.loc[0, "bp"] == 95
+    assert cardio_frame.loc[0, "gluc"] == 3
+
+    payload = RiskService().run(features)
+    assert {"cardio", "diabetes", "stroke"}.issubset(payload["models_ran"])
+
+
+def test_chat_path_handles_mocked_risk_extractor(monkeypatch):
+    from fastapi.testclient import TestClient
+    from langchain_core.runnables import RunnableLambda
+
+    import agents.agent_decision as decision
+    import app as app_module
+    from agents.agent_decision import AgentDecisionSchema
+
+    class RiskRouter(RunnableLambda):
+        def with_structured_output(self, _schema):
+            return self
+
+    router = RiskRouter(
+        lambda _input: AgentDecisionSchema(
+            agent="RISK_AGENT",
+            reasoning="A risk assessment was requested.",
+            confidence=1.0,
+        )
+    )
+    monkeypatch.setattr(decision.config.agent_decision, "llm", router)
+    monkeypatch.setattr(
+        decision.LocalGuardrails,
+        "check_input",
+        lambda _self, _text: (True, "SAFE"),
+    )
+    monkeypatch.setattr(
+        decision.LocalGuardrails,
+        "check_output",
+        lambda *_args: pytest.fail("Risk output must bypass the output guardrail"),
+    )
+    monkeypatch.setattr(
+        "risk.extractor.extract_features",
+        lambda _text: PatientFeatures(
+            age_years=55,
+            gender="female",
+            height_cm=160,
+            weight_kg=80,
+            glucose_mg_dl=180,
+            ap_hi=150,
+            ap_lo=95,
+            heart_disease=False,
+            cholesterol_mg_dl=250,
+            smoke=False,
+        ),
+    )
+    monkeypatch.setattr(
+        "risk.explain.explain_with_gemini",
+        lambda _payload: [{"text": "Simple risk explanation."}],
+    )
+    monkeypatch.setattr(decision, "thread_config", {"configurable": {"thread_id": "risk-chat-test"}})
+    client = TestClient(app_module.app)
+
+    response = client.post("/chat", json={"query": "Please assess my disease risk"})
+
+    assert response.status_code == 200
+    assert response.json()["agent"] == "RISK_AGENT"
+    assert "Simple risk explanation." in response.json()["response"]
+    assert "Diabetes:" in response.json()["response"]
+    assert "Cardio:" in response.json()["response"]
+
+
+def test_explanation_is_always_a_string():
+    from risk.explain import simple_explanation
+
+    explanation = simple_explanation({
+        "results": {
+            "cardio": {"probability": 0.2, "risk_band": "low"},
+        },
+        "models_skipped": [],
+        "missing_fields": [],
+    })
+    assert isinstance(explanation, str)
+
+
+def test_missing_fields_prompt_for_one_value_only():
+    from risk.explain import build_explanation
+
+    payload = {
+        "results": {},
+        "models_ran": [],
+        "models_skipped": [
+            {"disease": "diabetes", "reason": "missing required fields", "missing": ["ap_lo", "bmi"]}
+        ],
+        "missing_fields": ["ap_lo", "bmi"],
+    }
+    with patch("risk.explain.explain_with_gemini", return_value="Some models need more information."):
+        explanation = build_explanation(payload)
+
+    assert explanation.endswith("To continue, what is your diastolic blood pressure?")
+    assert "bmi" not in explanation
+
+
+def test_kidney_followup_uses_lab_report_instruction_only_when_close():
+    from risk.explain import missing_followup
+
+    close = {
+        "models_skipped": [
+            {"disease": "ckd", "reason": "missing required fields", "missing": ["albumin", "serum_creatinine"]}
+        ],
+    }
+    not_close = {
+        "models_skipped": [
+            {
+                "disease": "ckd",
+                "reason": "missing required fields",
+                "missing": ["albumin", "serum_creatinine", "hemoglobin"],
+            }
+        ],
+    }
+    assert missing_followup(close) == (
+        "For kidney screening, please share a lab report (upload) or the values: "
+        "creatinine, hemoglobin, urea, albumin."
+    )
+    assert missing_followup(not_close) == ""
+
+
+def test_chat_risk_response_lists_computed_results_and_supported_what_if_fields():
+    from risk.explain import format_risk_response
+
+    response = format_risk_response({
+        "results": {
+            "diabetes": {"risk_band": "medium", "probability": 0.6},
+            "cardio": {"risk_band": "low", "probability": 0.224},
+        },
+        "models_skipped": [
+            {"disease": "stroke", "reason": "missing required fields", "missing": ["heart_disease"]}
+        ],
+        "what_if": {
+            "cardio": {
+                "changes": {
+                    "weight_kg": {
+                        "+10%": {"probability": 0.25, "probability_change": 0.026},
+                        "+20%": {"probability": 0.29, "probability_change": 0.066},
+                    },
+                    "age_years": {
+                        "+10%": {"probability": 0.8, "probability_change": 0.576},
+                    },
+                },
+            },
+        },
+        "explanation": "Computed using the provided values.",
+    })
+
+    assert "Diabetes: medium risk (60.0%)." in response
+    assert "Stroke: skipped — missing required fields: heart_disease." in response
+    assert "Cardio: low risk (22.4%)." in response
+    assert "Cardio if weight changes — +10%: 25.0% (+2.6 points)" in response
+    assert "age_years" not in response
+
+
+def test_all_risk_models_are_loaded_during_app_initialization():
+    import app as app_module
+
+    assert app_module.RISK_MODEL_REGISTRY is REGISTRY
+    assert {"diabetes", "stroke", "ckd", "cardio"}.issubset(REGISTRY.models)
+
+
+def test_chat_extractor_receives_full_message_and_keeps_age_and_gender(monkeypatch, caplog):
+    from fastapi.testclient import TestClient
+    from langchain_core.runnables import RunnableLambda
+
+    import agents.agent_decision as decision
+    import app as app_module
+    from agents.agent_decision import AgentDecisionSchema
+
+    class RiskRouter(RunnableLambda):
+        def with_structured_output(self, _schema):
+            return self
+
+    router = RiskRouter(
+        lambda _input: AgentDecisionSchema(
+            agent="RISK_AGENT",
+            reasoning="A risk assessment was requested.",
+            confidence=1.0,
+        )
+    )
+    monkeypatch.setattr(decision.config.agent_decision, "llm", router)
+    monkeypatch.setattr(
+        decision.LocalGuardrails,
+        "check_input",
+        lambda _self, _text: (True, "SAFE"),
+    )
+    monkeypatch.setattr(
+        decision.LocalGuardrails,
+        "check_output",
+        lambda _self, output, _user_input: output,
+    )
+
+    user_text = "Main 55 saal ki female hoon, BP 150/95..."
+    expected_features = {
+        "age_years": None,
+        "gender": "female",
+        "height_cm": 160,
+        "weight_kg": 80,
+        "glucose_mg_dl": 180,
+        "ap_hi": 150,
+        "ap_lo": 95,
+        "heart_disease": False,
+        "cholesterol_mg_dl": 250,
+        "smoke": False,
+    }
+    mock_llm = MagicMock()
+    structured_llm = MagicMock()
+    structured_llm.invoke.return_value = expected_features
+    mock_llm.with_structured_output.return_value = structured_llm
+    monkeypatch.setattr("risk.extractor.make_extractor_llm", lambda: mock_llm)
+    monkeypatch.setattr(
+        "risk.explain.explain_with_gemini",
+        lambda _payload: "This is a screening estimate.",
+    )
+    monkeypatch.setattr(
+        decision,
+        "thread_config",
+        {"configurable": {"thread_id": "risk-chat-age-gender-test"}},
+    )
+
+    caplog.set_level(logging.INFO)
+    with TestClient(app_module.app) as client:
+        response = client.post("/chat", json={"query": user_text})
+
+    assert response.status_code == 200
+    assert response.json()["agent"] == "RISK_AGENT"
+    assert "Diabetes:" in response.json()["response"]
+    assert "Cardio:" in response.json()["response"]
+    assert "55.0" in caplog.text
+    assert "'gender': 'female'" in caplog.text
+    extraction_prompt = structured_llm.invoke.call_args.args[0]
+    assert extraction_prompt.endswith(f"Text:\n{user_text}\n")
+    assert "Extracted risk PatientFeatures" in caplog.text
+    assert "Using regex age fallback for extracted age_years=55.0" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Main 55 saal ki female hoon",
+        "I am 55 years old",
+        "age 55",
+        "umar 55",
+    ],
+)
+def test_extractor_falls_back_to_age_patterns_when_llm_age_is_null(text, caplog):
+    mock_llm = MagicMock()
+    structured_llm = MagicMock()
+    structured_llm.invoke.return_value = {"age_years": None, "gender": "female"}
+    mock_llm.with_structured_output.return_value = structured_llm
+
+    caplog.set_level(logging.INFO)
+    with patch("risk.extractor.make_extractor_llm", return_value=mock_llm):
+        from risk.extractor import extract_features
+
+        features = extract_features(text)
+
+    assert features.age_years == 55
+    assert "Using regex age fallback" in caplog.text

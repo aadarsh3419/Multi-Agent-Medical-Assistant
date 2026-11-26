@@ -19,15 +19,15 @@ RISK_BANDS = (("low", 0.33), ("medium", 0.66), ("high", 1.0))
 CARDIO_GENDER_CODING = {"female": 1, "male": 2}
 CARDIO_GENDER_DEFAULT = 1
 
-DIABETES_REQUIRED = ["glucose_mg_dl", "bmi", "age_years", "blood_pressure_diastolic"]
+DIABETES_REQUIRED = ["glucose_mg_dl", "bmi", "age_years", "ap_lo"]
 DIABETES_MODEL_COLUMNS = [
     "Pregnancies", "Glucose", "BloodPressure", "SkinThickness",
     "Insulin", "BMI", "DiabetesPedigreeFunction", "Age",
 ]
 
 STROKE_REQUIRED = [
-    "age_years", "avg_glucose_level_mg_dl", "bmi", "hypertension",
-    "heart_disease", "gender", "smoking_status",
+    "age_years", "glucose_mg_dl", "bmi", "ap_hi", "ap_lo",
+    "heart_disease", "gender", "smoke",
 ]
 STROKE_MODEL_COLUMNS = [
     "age", "hypertension", "heart_disease", "avg_glucose_level", "bmi",
@@ -49,7 +49,7 @@ STROKE_DEFAULTS = {
 STROKE_BMI_FILL_METHOD = "TODO"
 
 CKD_REQUIRED = [
-    "age_years", "bp_mmHg", "serum_creatinine", "hemoglobin",
+    "age_years", "ap_lo", "serum_creatinine", "hemoglobin",
     "blood_urea", "albumin",
 ]
 CKD_MODEL_COLUMNS = [

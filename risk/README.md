@@ -14,9 +14,10 @@ This module provides screening estimates from four existing machine-learning mod
 
 ## Missing-data rules
 
-- Diabetes requires glucose, BMI, age, and diastolic pressure. Other diabetes fields may be missing and are left for the model imputer.
-- Stroke requires age, glucose, BMI, hypertension, heart disease, gender, and smoking status. Missing ever-married, work type, and residence use baseline dummies and are reported.
-- CKD requires age, blood pressure, serum creatinine, hemoglobin, blood urea, and albumin. Missing required fields skip CKD; remaining missing fields are left for the fitted pipeline imputer.
+- Canonical shared fields are `glucose_mg_dl`, `ap_hi`, `ap_lo`, and `smoke`; systolic/diastolic inputs are not duplicated under alternate names.
+- Diabetes requires glucose, BMI, age, and `ap_lo` (the diastolic reading). Other diabetes fields may be missing and are left for the model imputer.
+- Stroke requires age, glucose, BMI, `ap_hi`, `ap_lo`, heart disease, gender, and `smoke`. Hypertension is derived from the two BP readings. `smoke` maps to the model's `smoking_status` categories. Missing ever-married, work type, and residence use baseline dummies and are reported.
+- CKD requires age, `ap_lo` as blood pressure, serum creatinine, hemoglobin, blood urea, and albumin. Missing required fields skip CKD; remaining missing fields are left for the fitted pipeline imputer.
 - Cardio requires age, gender, height, weight, systolic and diastolic pressure, cholesterol, and glucose. Missing smoke, alcohol, and active values use 0, 0, and 1 and are reported.
 
 All model predictions should be interpreted as educational screening estimates and reviewed by a clinician.

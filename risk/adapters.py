@@ -1,4 +1,3 @@
-import math
 from typing import Dict, List, Tuple
 
 import pandas as pd
@@ -12,6 +11,8 @@ from .constants import (
     CARDIO_DEFAULTS,
     CARDIO_CHOLESTEROL_LEVELS,
     CARDIO_GLUCOSE_LEVELS,
+    HYPERTENSION_AP_HIGH_MIN,
+    HYPERTENSION_AP_LOW_MIN,
 )
 from .schema import PatientFeatures
 
@@ -44,7 +45,7 @@ def adapt_diabetes(features: PatientFeatures) -> Tuple[pd.DataFrame, Dict[str, L
     values = {
         "Pregnancies": features.pregnancies,
         "Glucose": features.glucose_mg_dl,
-        "BloodPressure": features.blood_pressure_diastolic,
+        "BloodPressure": features.ap_lo,
         "SkinThickness": features.skin_thickness_mm,
         "Insulin": features.insulin_mu_ml,
         "BMI": _bmi(features),
@@ -52,7 +53,11 @@ def adapt_diabetes(features: PatientFeatures) -> Tuple[pd.DataFrame, Dict[str, L
         "Age": features.age_years,
     }
     bmi = _bmi(features)
-    missing = _missing(features, ["glucose_mg_dl", "age_years", "blood_pressure_diastolic"])
+    diastolic = features.ap_lo
+    values["BloodPressure"] = diastolic
+    missing = _missing(features, ["glucose_mg_dl", "age_years"])
+    if diastolic is None:
+        missing.append("ap_lo")
     if bmi is None:
         missing.append("bmi")
     imputed = [
@@ -71,24 +76,29 @@ def adapt_diabetes(features: PatientFeatures) -> Tuple[pd.DataFrame, Dict[str, L
 
 def adapt_stroke(features: PatientFeatures) -> Tuple[pd.DataFrame, Dict[str, List[str]], Dict[str, str]]:
     bmi = _bmi(features)
-    hypertension = features.hypertension
-    if hypertension is None:
-        systolic = features.ap_hi
-        diastolic = features.ap_lo if features.ap_lo is not None else features.blood_pressure_diastolic
-        if systolic is not None or diastolic is not None:
-            hypertension = (systolic is not None and systolic >= 140) or (diastolic is not None and diastolic >= 90)
+    hypertension = None
+    if features.ap_hi is not None and features.ap_lo is not None:
+        hypertension = (
+            features.ap_hi >= HYPERTENSION_AP_HIGH_MIN
+            or features.ap_lo >= HYPERTENSION_AP_LOW_MIN
+        )
 
-    required_names = ["age_years", "avg_glucose_level_mg_dl", "bmi", "hypertension", "heart_disease", "gender", "smoking_status"]
     raw_required = {
         "age_years": features.age_years,
-        "avg_glucose_level_mg_dl": features.avg_glucose_level_mg_dl,
+        "glucose_mg_dl": features.glucose_mg_dl,
         "bmi": bmi,
         "hypertension": hypertension,
         "heart_disease": features.heart_disease,
         "gender": features.gender,
-        "smoking_status": features.smoking_status,
+        "smoke": features.smoke,
     }
     missing = [name for name, value in raw_required.items() if value is None]
+    if hypertension is None:
+        missing = [name for name in missing if name != "hypertension"]
+        missing.extend(
+            name for name, value in (("ap_hi", features.ap_hi), ("ap_lo", features.ap_lo))
+            if value is None
+        )
 
     gender = features.gender or "other"
     assumed_defaults = {}
@@ -99,12 +109,12 @@ def adapt_stroke(features: PatientFeatures) -> Tuple[pd.DataFrame, Dict[str, Lis
     if features.residence_type is None:
         assumed_defaults["Residence_type"] = "Rural"
 
-    smoking = features.smoking_status or "Unknown"
+    smoking = "smokes" if features.smoke else "never smoked"
     values = {
         "age": features.age_years,
         "hypertension": int(hypertension) if hypertension is not None else 0,
         "heart_disease": int(features.heart_disease) if features.heart_disease is not None else 0,
-        "avg_glucose_level": features.avg_glucose_level_mg_dl,
+        "avg_glucose_level": features.glucose_mg_dl,
         "bmi": bmi,
         "gender_Male": int(gender == "male"),
         "gender_Other": int(gender == "other"),
@@ -126,7 +136,7 @@ def adapt_stroke(features: PatientFeatures) -> Tuple[pd.DataFrame, Dict[str, Lis
 def adapt_ckd(features: PatientFeatures) -> Tuple[pd.DataFrame, Dict[str, List[str]], Dict[str, str]]:
     values = {
         "age": features.age_years,
-        "bp": features.bp_mmHg,
+        "bp": features.ap_lo,
         "sg": features.specific_gravity,
         "al": features.albumin,
         "su": features.sugar,
@@ -134,7 +144,7 @@ def adapt_ckd(features: PatientFeatures) -> Tuple[pd.DataFrame, Dict[str, List[s
         "pc": features.pc,
         "pcc": features.pcc,
         "ba": features.ba,
-        "bgr": features.blood_glucose_mg_dl,
+        "bgr": features.glucose_mg_dl,
         "bu": features.blood_urea,
         "sc": features.serum_creatinine,
         "sod": features.sodium,
@@ -150,7 +160,7 @@ def adapt_ckd(features: PatientFeatures) -> Tuple[pd.DataFrame, Dict[str, List[s
         "pe": features.pe,
         "ane": features.ane,
     }
-    missing = _missing(features, ["age_years", "bp_mmHg", "serum_creatinine", "hemoglobin", "blood_urea", "albumin"])
+    missing = _missing(features, ["age_years", "ap_lo", "serum_creatinine", "hemoglobin", "blood_urea", "albumin"])
     model_names = ["age", "bp", "sg", "al", "su", "rbc", "pc", "pcc", "ba", "bgr", "bu", "sc", "sod", "pot", "hemo", "pcv", "wbcc", "rbcc", "htn", "dm", "cad", "appet", "pe", "ane"]
     imputed = [model_names[i] for i, value in enumerate([values[name] for name in model_names]) if value is None]
     details = {"required_missing": missing, "imputed_by_model": imputed, "assumed_defaults": []}
@@ -161,7 +171,7 @@ def adapt_cardio(features: PatientFeatures) -> Tuple[pd.DataFrame, Dict[str, Lis
     bmi = _bmi(features)
     gender_value = 1 if features.gender != "male" else 2
     cholesterol = features.cholesterol_mg_dl
-    glucose = features.glucose_mg_dl_cardio if features.glucose_mg_dl_cardio is not None else features.glucose_mg_dl
+    glucose = features.glucose_mg_dl
     cholesterol_level = _cardio_level(cholesterol, CARDIO_CHOLESTEROL_LEVELS)
     glucose_level = _cardio_level(glucose, CARDIO_GLUCOSE_LEVELS)
     values = {
